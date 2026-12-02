@@ -15,6 +15,8 @@
     <PackageTags>vatech;ezdent;ezdent-i;dental;pms;x-ray;dicom;imaging;bridge;wpf</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/UtkarshBandekar/Vatech.EzDent.Sdk</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/UtkarshBandekar/Vatech.EzDent.Sdk.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <IncludeSymbols>true</IncludeSymbols>
