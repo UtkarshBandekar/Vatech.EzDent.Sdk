@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.nupkg
+*.snupkg
+TestResults/
+publish/
+artifacts/
+vatech-report.txt

@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vatech EzDent-i Web PMS Bridge Demo</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+    .card { border: 1px solid #d1d5db; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; background: #f9fafb; }
+    .grid { display: grid; grid-template-columns: 140px 1fr; gap: 0.6rem; align-items: center; }
+    input, select { padding: 0.45rem; border: 1px solid #cbd5e1; border-radius: 4px; }
+    button { padding: 0.55rem 1rem; border: 0; border-radius: 6px; background: #0f766e; color: #fff; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #334155; }
+    pre { background: #111827; color: #e5e7eb; padding: 0.85rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <h1>Vatech EzDent-i Web PMS Integration</h1>
+  <p>Connects your web PMS frontend to <code>Vatech.EzDent.LocalBridge</code> on the clinic laptop.</p>
+
+  <div class="card">
+    <button id="btnHealth" class="secondary">Check Local Bridge Status</button>
+    <button id="btnExports" class="secondary">List Recent X-Ray Exports</button>
+    <pre id="statusOutput">Click "Check Local Bridge Status" to verify EzDent-i on this PC...</pre>
+  </div>
+
+  <div class="card">
+    <h3>Open Patient in EzDent-i</h3>
+    <div class="grid">
+      <label for="chartNumber">Chart Number</label>
+      <input id="chartNumber" value="P-1001" />
+
+      <label for="firstName">First Name</label>
+      <input id="firstName" value="Aarav" />
+
+      <label for="lastName">Last Name</label>
+      <input id="lastName" value="Sharma" />
+
+      <label for="birthday">Birthday</label>
+      <input id="birthday" type="date" value="1992-05-14" />
+
+      <label for="gender">Gender</label>
+      <select id="gender">
+        <option value="Male">Male</option>
+        <option value="Female">Female</option>
+        <option value="Other">Other</option>
+      </select>
+
+      <label for="mobile">Mobile</label>
+      <input id="mobile" value="+91-9876543210" />
+    </div>
+    <p><button id="btnOpen">Launch EzDent-i for Patient</button></p>
+  </div>
+
+  <script type="module">
+    import { EzDentWebBridgeClient } from "./vatech-ezdent-bridge.js";
+
+    const bridge = new EzDentWebBridgeClient({ baseUrl: "http://127.0.0.1:47892" });
+    const out = document.getElementById("statusOutput");
+
+    document.getElementById("btnHealth").addEventListener("click", async () => {
+      try {
+        const health = await bridge.getHealth();
+        out.textContent = JSON.stringify(health, null, 2);
+      } catch (err) {
+        out.textContent = `Error: ${err.message}\nMake sure Vatech.EzDent.LocalBridge is running on this laptop.`;
+      }
+    });
+
+    document.getElementById("btnExports").addEventListener("click", async () => {
+      try {
+        const exportsData = await bridge.getRecentExports(10);
+        out.textContent = JSON.stringify(exportsData, null, 2);
+      } catch (err) {
+        out.textContent = `Error: ${err.message}`;
+      }
+    });
+
+    document.getElementById("btnOpen").addEventListener("click", async () => {
+      try {
+        const result = await bridge.openPatient({
+          chartNumber: document.getElementById("chartNumber").value.trim(),
+          firstName: document.getElementById("firstName").value.trim(),
+          lastName: document.getElementById("lastName").value.trim(),
+          birthday: document.getElementById("birthday").value || null,
+          gender: document.getElementById("gender").value,
+          mobile: document.getElementById("mobile").value.trim()
+        });
+        out.textContent = JSON.stringify(result, null, 2);
+      } catch (err) {
+        out.textContent = `Error: ${err.message}`;
+      }
+    });
+  </script>
+</body>
+</html>

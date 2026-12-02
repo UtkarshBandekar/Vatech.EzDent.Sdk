@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RollForward>LatestMajor</RollForward>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Vatech.EzDent.LocalBridge</AssemblyName>
+    <RootNamespace>Vatech.EzDent.LocalBridge</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Vatech.EzDent.Sdk\Vatech.EzDent.Sdk.csproj" />
+  </ItemGroup>
+
+</Project>
