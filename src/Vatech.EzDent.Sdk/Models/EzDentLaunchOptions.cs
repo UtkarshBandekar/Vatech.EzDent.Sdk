@@ -28,8 +28,14 @@ namespace Vatech.EzDent.Sdk.Models
         public string BirthdayFormat { get; set; } = "dd/MM/yyyy";
 
         /// <summary>
+        /// Text encoding name used when writing <c>linkage.xml</c> (for example <c>utf-8</c> or <c>windows-1252</c>).
+        /// Defaults to <c>utf-8</c>.
+        /// </summary>
+        public string XmlEncodingName { get; set; } = "utf-8";
+
+        /// <summary>
         /// Requests Windows UAC elevation (<c>Verb = "runas"</c>) when starting the loader process.
-        /// Useful when EzDent-i or Acquisition Agent requires Administrator privileges on Windows 10/11.
+        /// Prefer running <c>GrantBinFolderAccess()</c> once as Administrator instead so daily launches need no prompt.
         /// </summary>
         public bool RunAsAdministrator { get; set; }
 
@@ -39,14 +45,22 @@ namespace Vatech.EzDent.Sdk.Models
         public string? AdditionalArguments { get; set; }
 
         /// <summary>
-        /// When <c>true</c>, deletes <c>linkage.xml</c> after <see cref="CleanupDelayMs"/> to avoid leaving PHI on disk.
+        /// When <c>true</c>, waits until the loader finishes reading <c>linkage.xml</c> (loader exit or file removal,
+        /// bounded by <see cref="CleanupTimeoutMs"/>) and deletes <c>linkage.xml</c> so patient PHI is not left on disk.
+        /// Defaults to <c>true</c>.
         /// </summary>
-        public bool CleanupLinkageXmlAfterLaunch { get; set; }
+        public bool CleanupLinkageXmlAfterLaunch { get; set; } = true;
 
         /// <summary>
-        /// Delay in milliseconds before removing <c>linkage.xml</c> when <see cref="CleanupLinkageXmlAfterLaunch"/> is enabled.
-        /// Defaults to 5000 ms so EzDent-i has time to read the file on startup.
+        /// Maximum time in milliseconds to wait for the loader process to exit or consume <c>linkage.xml</c>
+        /// before deleting the file. Defaults to 15000 ms.
         /// </summary>
-        public int CleanupDelayMs { get; set; } = 5000;
+        public int CleanupTimeoutMs { get; set; } = 15000;
+
+        /// <summary>
+        /// Maximum time in milliseconds to wait for another concurrent launch to finish before failing with
+        /// <see cref="EzDentLaunchErrorCode.Timeout"/>. Defaults to 15000 ms.
+        /// </summary>
+        public int LockTimeoutMs { get; set; } = 15000;
     }
 }

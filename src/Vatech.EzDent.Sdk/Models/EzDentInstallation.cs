@@ -53,6 +53,16 @@ namespace Vatech.EzDent.Sdk.Models
         public string? ExportDirectory { get; set; }
 
         /// <summary>
+        /// Optional EzDent-i cache images directory (e.g., <c>...\EzDent-i for India\Cache\Images</c>) containing companion <c>.dcm</c> files.
+        /// </summary>
+        public string? CacheImagesDirectory { get; set; }
+
+        /// <summary>
+        /// Optional Vatech File Manager data root (e.g., <c>...\Common\FM\FMData\Files</c>) from <c>SOFTWARE\Ewoosoft\Common\FM</c>.
+        /// </summary>
+        public string? FmDataFilesDirectory { get; set; }
+
+        /// <summary>
         /// Returns the best available default loader path for this installation.
         /// </summary>
         public string? PreferredLoaderPath =>

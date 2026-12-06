@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinkageParameter>
+  <Patient LastName="Smith" FirstName="John" ChartNumber="123">
+    <Birthday>18/12/1972</Birthday>
+    <Address>123 Main St, Salem, OR</Address>
+    <ZipCode>97302</ZipCode>
+    <Phone>(503)363-5432</Phone>
+    <Mobile>(503)215-3215</Mobile>
+    <SocialID>123456789</SocialID>
+    <Gender>Male</Gender>
+  </Patient>
+</LinkageParameter>

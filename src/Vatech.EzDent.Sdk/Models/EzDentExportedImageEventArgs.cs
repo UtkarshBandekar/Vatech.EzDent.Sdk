@@ -3,19 +3,25 @@ using System;
 namespace Vatech.EzDent.Sdk.Models
 {
     /// <summary>
-    /// Event arguments raised when EzDent-i exports a new image into the configured export folder.
+    /// Event arguments raised when EzDent-i finishes writing an exported image into the watched export folder.
     /// </summary>
     public sealed class EzDentExportedImageEventArgs : EventArgs
     {
         /// <summary>
         /// Initializes a new instance of <see cref="EzDentExportedImageEventArgs"/>.
         /// </summary>
-        public EzDentExportedImageEventArgs(string filePath, string fileName, long fileSizeBytes, DateTimeOffset detectedAtUtc)
+        public EzDentExportedImageEventArgs(
+            string filePath,
+            string fileName,
+            long fileSizeBytes,
+            DateTimeOffset detectedAtUtc,
+            ExportedImagePatientMatch? patientMatch = null)
         {
             FilePath = filePath;
             FileName = fileName;
             FileSizeBytes = fileSizeBytes;
             DetectedAtUtc = detectedAtUtc;
+            PatientMatch = patientMatch;
         }
 
         /// <summary>
@@ -29,13 +35,18 @@ namespace Vatech.EzDent.Sdk.Models
         public string FileName { get; }
 
         /// <summary>
-        /// File size in bytes when detected.
+        /// File size in bytes once the file finished flushing to disk.
         /// </summary>
         public long FileSizeBytes { get; }
 
         /// <summary>
-        /// UTC timestamp when the file was observed.
+        /// UTC timestamp when the file became ready.
         /// </summary>
         public DateTimeOffset DetectedAtUtc { get; }
+
+        /// <summary>
+        /// Best-effort patient attribution and confidence score, if an <see cref="Services.EzDentExportMatcher"/> is configured.
+        /// </summary>
+        public ExportedImagePatientMatch? PatientMatch { get; }
     }
 }

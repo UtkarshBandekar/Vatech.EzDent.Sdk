@@ -38,12 +38,19 @@ public partial class MainWindow : Window
         {
             try
             {
-                _exportWatcher = new EzDentExportWatcher(install.ExportDirectory);
+                _exportWatcher = new EzDentExportWatcher(new EzDentExportWatcherOptions
+                {
+                    ExportDirectory = install.ExportDirectory,
+                    PatientMatcher = new EzDentExportMatcher(_ezDentClient)
+                });
                 _exportWatcher.ImageExported += (_, args) =>
                 {
                     Dispatcher.Invoke(() =>
                     {
-                        LogBox.AppendText($"[Export] New image detected: {args.FilePath} ({args.FileSizeBytes} bytes)\n");
+                        var matchInfo = args.PatientMatch != null
+                            ? $" | Match: {args.PatientMatch.ChartNumber ?? "(none)"} [{args.PatientMatch.Confidence}/{args.PatientMatch.Source}]"
+                            : string.Empty;
+                        LogBox.AppendText($"[Export] Ready: {args.FilePath} ({args.FileSizeBytes} bytes){matchInfo}\n");
                     });
                 };
                 _exportWatcher.Start();
@@ -82,7 +89,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            LogBox.AppendText($"[ERROR] {result.ErrorMessage}\n");
+            LogBox.AppendText($"[ERROR:{result.ErrorCode}] {result.ErrorMessage}\n");
         }
     }
 }

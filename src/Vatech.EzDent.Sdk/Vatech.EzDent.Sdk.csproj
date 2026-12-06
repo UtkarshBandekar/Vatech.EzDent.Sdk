@@ -9,9 +9,9 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>Vatech.EzDent.Sdk</PackageId>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Authors>Dental PMS Open Integration Contributors</Authors>
-    <Description>Open-source C# .NET SDK for integrating Dental Practice Management Systems (WPF and Web via local bridge) with Vatech EzDent-i dental imaging software using the linkage.xml bridge, Registry auto-discovery, and export directory watching.</Description>
+    <Description>Open-source C# .NET SDK for integrating Dental Practice Management Systems with Vatech EzDent-i dental imaging software using the linkage.xml bridge, Registry auto-discovery, one-time Bin folder ACL setup, and DICOM/recent-patient export matching. Not affiliated with Vatech.</Description>
     <PackageTags>vatech;ezdent;ezdent-i;dental;pms;x-ray;dicom;imaging;bridge;wpf</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -19,12 +19,14 @@
     <RepositoryUrl>https://github.com/UtkarshBandekar/Vatech.EzDent.Sdk.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0' OR '$(TargetFramework)' == 'net8.0' OR '$(TargetFramework)' == 'net10.0'">
     <PackageReference Include="Microsoft.Win32.Registry" Version="5.0.0" />
+    <PackageReference Include="System.IO.FileSystem.AccessControl" Version="5.0.0" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">

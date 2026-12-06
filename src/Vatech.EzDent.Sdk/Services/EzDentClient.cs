@@ -1,43 +1,59 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Text;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Vatech.EzDent.Sdk.Abstractions;
 using Vatech.EzDent.Sdk.Discovery;
 using Vatech.EzDent.Sdk.Models;
+using Vatech.EzDent.Sdk.Security;
 using Vatech.EzDent.Sdk.Xml;
 
 namespace Vatech.EzDent.Sdk.Services
 {
     /// <summary>
-    /// Default implementation of <see cref="IEzDentClient"/> using the Vatech <c>linkage.xml</c> bridge.
+    /// Default implementation of <see cref="IEzDentClient"/> using the Vatech <c>linkage.xml</c> bridge
+    /// with serialized locking and loader-aware cleanup.
     /// </summary>
     public sealed class EzDentClient : IEzDentClient
     {
+        private const string GlobalMutexName = @"Local\Vatech.EzDent.Sdk.LinkageLock";
+        private static readonly SemaphoreSlim InProcessLock = new SemaphoreSlim(1, 1);
+
         private readonly IProcessRunner _processRunner;
+        private readonly IRegistryReader? _registryReader;
+        private readonly object _historyGate = new object();
+        private readonly List<RecentOpenedPatient> _recentPatients = new List<RecentOpenedPatient>();
 
         /// <summary>
         /// Creates a new <see cref="EzDentClient"/> using the system process runner.
         /// </summary>
         public EzDentClient()
-            : this(new SystemProcessRunner())
+            : this(new SystemProcessRunner(), null)
         {
         }
 
         /// <summary>
-        /// Creates a new <see cref="EzDentClient"/> with a custom <see cref="IProcessRunner"/> (for testing).
+        /// Creates a new <see cref="EzDentClient"/> with custom abstractions (primarily for testing).
         /// </summary>
-        public EzDentClient(IProcessRunner processRunner)
+        public EzDentClient(IProcessRunner processRunner, IRegistryReader? registryReader = null)
         {
             _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
+            _registryReader = registryReader;
         }
 
         /// <inheritdoc />
         public EzDentInstallation DiscoverInstallation(string? customBinOrRootDirectory = null)
         {
-            return EzDentInstallationLocator.Discover(customBinOrRootDirectory);
+            return EzDentInstallationLocator.Discover(customBinOrRootDirectory, _registryReader);
+        }
+
+        /// <inheritdoc />
+        public GrantBinFolderAccessResult GrantBinFolderAccess(string? customBinOrRootDirectory = null)
+        {
+            return EzDentPermissions.GrantBinFolderAccess(customBinOrRootDirectory);
         }
 
         /// <inheritdoc />
@@ -49,7 +65,8 @@ namespace Vatech.EzDent.Sdk.Services
             }
 
             var format = options?.BirthdayFormat ?? "dd/MM/yyyy";
-            return LinkageXmlSerializer.Serialize(patient, format);
+            var encoding = options?.XmlEncodingName ?? "utf-8";
+            return LinkageXmlSerializer.Serialize(patient, format, encoding);
         }
 
         /// <inheritdoc />
@@ -71,10 +88,114 @@ namespace Vatech.EzDent.Sdk.Services
                 return new EzDentLaunchResult
                 {
                     Success = false,
+                    ErrorCode = EzDentLaunchErrorCode.ValidationFailed,
                     ErrorMessage = string.Join(" ", errors)
                 };
             }
 
+            var lockTimeoutMs = options.LockTimeoutMs > 0 ? options.LockTimeoutMs : 15000;
+            bool inProcessAcquired = false;
+            Mutex? namedMutex = null;
+            bool mutexAcquired = false;
+
+            try
+            {
+                inProcessAcquired = await InProcessLock.WaitAsync(lockTimeoutMs, cancellationToken).ConfigureAwait(false);
+                if (!inProcessAcquired)
+                {
+                    return new EzDentLaunchResult
+                    {
+                        Success = false,
+                        ErrorCode = EzDentLaunchErrorCode.Timeout,
+                        ErrorMessage = "Timed out waiting for a previous EzDent-i launch to finish."
+                    };
+                }
+
+                try
+                {
+                    namedMutex = new Mutex(false, GlobalMutexName);
+                    try
+                    {
+                        mutexAcquired = namedMutex.WaitOne(lockTimeoutMs);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        mutexAcquired = true;
+                    }
+
+                    if (!mutexAcquired)
+                    {
+                        return new EzDentLaunchResult
+                        {
+                            Success = false,
+                            ErrorCode = EzDentLaunchErrorCode.Timeout,
+                            ErrorMessage = "Timed out waiting for another PMS instance to finish launching EzDent-i."
+                        };
+                    }
+                }
+                catch
+                {
+                    // Cross-process mutex may not be supported in some sandboxes; in-process SemaphoreSlim still serializes calls.
+                }
+
+                return await OpenPatientCoreAsync(patient, options, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return new EzDentLaunchResult
+                {
+                    Success = false,
+                    ErrorCode = EzDentLaunchErrorCode.Cancelled,
+                    ErrorMessage = "Launching EzDent-i was cancelled."
+                };
+            }
+            finally
+            {
+                if (mutexAcquired && namedMutex != null)
+                {
+                    try { namedMutex.ReleaseMutex(); } catch { }
+                }
+
+                namedMutex?.Dispose();
+
+                if (inProcessAcquired)
+                {
+                    InProcessLock.Release();
+                }
+            }
+        }
+
+        /// <inheritdoc />
+        public bool DeleteLinkageXml(string? customBinOrRootDirectory = null)
+        {
+            var installation = DiscoverInstallation(customBinOrRootDirectory);
+            if (string.IsNullOrWhiteSpace(installation.BinDirectory))
+            {
+                return false;
+            }
+
+            var linkageXmlPath = Path.Combine(installation.BinDirectory, LinkageXmlSerializer.LinkageFileName);
+            return TryDeleteFile(linkageXmlPath);
+        }
+
+        /// <inheritdoc />
+        public IReadOnlyList<RecentOpenedPatient> GetRecentOpenedPatients(TimeSpan withinWindow)
+        {
+            var cutoff = DateTimeOffset.UtcNow - withinWindow;
+            lock (_historyGate)
+            {
+                return _recentPatients
+                    .Where(p => p.OpenedAtUtc >= cutoff)
+                    .OrderByDescending(p => p.OpenedAtUtc)
+                    .ToList();
+            }
+        }
+
+        private async Task<EzDentLaunchResult> OpenPatientCoreAsync(
+            EzDentPatient patient,
+            EzDentLaunchOptions options,
+            CancellationToken cancellationToken)
+        {
             var installation = DiscoverInstallation(options.CustomBinDirectory);
             var loaderPath = ResolveLoaderPath(installation, options);
             var binDirectory = !string.IsNullOrWhiteSpace(options.CustomBinDirectory)
@@ -86,6 +207,7 @@ namespace Vatech.EzDent.Sdk.Services
                 return new EzDentLaunchResult
                 {
                     Success = false,
+                    ErrorCode = EzDentLaunchErrorCode.EzDentNotInstalled,
                     LoaderPath = loaderPath,
                     ErrorMessage = "EzDent-i installation or loader executable could not be found. " +
                                    "Verify EzDent-i is installed or set EzDentLaunchOptions.CustomBinDirectory / CustomLoaderPath."
@@ -98,20 +220,20 @@ namespace Vatech.EzDent.Sdk.Services
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-
-                var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-                File.WriteAllText(linkageXmlPath, xml, utf8NoBom);
+                var encoding = LinkageXmlSerializer.ResolveEncoding(options.XmlEncodingName);
+                File.WriteAllText(linkageXmlPath, xml, encoding);
             }
             catch (UnauthorizedAccessException ex)
             {
                 return new EzDentLaunchResult
                 {
                     Success = false,
+                    ErrorCode = EzDentLaunchErrorCode.NoWriteAccess,
                     LoaderPath = loaderPath,
                     LinkageXmlPath = linkageXmlPath,
                     GeneratedXml = xml,
                     ErrorMessage = $"Permission denied writing '{linkageXmlPath}'. " +
-                                   "Grant Modify permission on the EzDent-i Bin folder or run the PMS/LocalBridge with elevated privileges. " +
+                                   "Run GrantBinFolderAccess() (or --grant-access) once as Administrator so standard users can write to the Bin folder. " +
                                    $"Details: {ex.Message}"
                 };
             }
@@ -120,6 +242,7 @@ namespace Vatech.EzDent.Sdk.Services
                 return new EzDentLaunchResult
                 {
                     Success = false,
+                    ErrorCode = EzDentLaunchErrorCode.UnexpectedError,
                     LoaderPath = loaderPath,
                     LinkageXmlPath = linkageXmlPath,
                     GeneratedXml = xml,
@@ -127,6 +250,7 @@ namespace Vatech.EzDent.Sdk.Services
                 };
             }
 
+            IProcessHandle? processHandle = null;
             int? processId;
             try
             {
@@ -146,13 +270,18 @@ namespace Vatech.EzDent.Sdk.Services
                     startInfo.Verb = "runas";
                 }
 
-                processId = _processRunner.Start(startInfo);
+                processHandle = _processRunner.Start(startInfo);
+                processId = processHandle?.ProcessId;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
+                processHandle?.Dispose();
+                TryDeleteFile(linkageXmlPath);
+
                 return new EzDentLaunchResult
                 {
                     Success = false,
+                    ErrorCode = EzDentLaunchErrorCode.LoaderStartFailed,
                     LoaderPath = loaderPath,
                     LinkageXmlPath = linkageXmlPath,
                     GeneratedXml = xml,
@@ -160,16 +289,26 @@ namespace Vatech.EzDent.Sdk.Services
                 };
             }
 
-            if (options.CleanupLinkageXmlAfterLaunch)
+            try
             {
-                var delay = options.CleanupDelayMs > 0 ? options.CleanupDelayMs : 5000;
-                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                TryDeleteFile(linkageXmlPath);
+                RecordOpenedPatient(patient);
+
+                if (options.CleanupLinkageXmlAfterLaunch)
+                {
+                    var timeoutMs = options.CleanupTimeoutMs > 0 ? options.CleanupTimeoutMs : 15000;
+                    await WaitUntilConsumedThenDeleteAsync(linkageXmlPath, processHandle, timeoutMs, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                processHandle?.Dispose();
             }
 
             return new EzDentLaunchResult
             {
                 Success = true,
+                ErrorCode = EzDentLaunchErrorCode.None,
                 LoaderPath = loaderPath,
                 LinkageXmlPath = linkageXmlPath,
                 ProcessId = processId,
@@ -177,17 +316,48 @@ namespace Vatech.EzDent.Sdk.Services
             };
         }
 
-        /// <inheritdoc />
-        public bool DeleteLinkageXml(string? customBinOrRootDirectory = null)
+        private async Task WaitUntilConsumedThenDeleteAsync(
+            string linkageXmlPath,
+            IProcessHandle? processHandle,
+            int timeoutMs,
+            CancellationToken cancellationToken)
         {
-            var installation = DiscoverInstallation(customBinOrRootDirectory);
-            if (string.IsNullOrWhiteSpace(installation.BinDirectory))
+            var elapsed = 0;
+            const int pollMs = 100;
+
+            while (elapsed < timeoutMs)
             {
-                return false;
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (!File.Exists(linkageXmlPath))
+                {
+                    return;
+                }
+
+                if (processHandle != null && processHandle.HasExited)
+                {
+                    TryDeleteFile(linkageXmlPath);
+                    return;
+                }
+
+                var step = Math.Min(pollMs, timeoutMs - elapsed);
+                await Task.Delay(step, cancellationToken).ConfigureAwait(false);
+                elapsed += step;
             }
 
-            var linkageXmlPath = Path.Combine(installation.BinDirectory, LinkageXmlSerializer.LinkageFileName);
-            return TryDeleteFile(linkageXmlPath);
+            TryDeleteFile(linkageXmlPath);
+        }
+
+        private void RecordOpenedPatient(EzDentPatient patient)
+        {
+            lock (_historyGate)
+            {
+                _recentPatients.Add(new RecentOpenedPatient(patient, DateTimeOffset.UtcNow));
+                if (_recentPatients.Count > 50)
+                {
+                    _recentPatients.RemoveRange(0, _recentPatients.Count - 50);
+                }
+            }
         }
 
         private static string? ResolveLoaderPath(EzDentInstallation installation, EzDentLaunchOptions options)

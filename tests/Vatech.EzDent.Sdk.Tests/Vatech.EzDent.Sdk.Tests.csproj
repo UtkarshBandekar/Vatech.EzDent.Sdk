@@ -15,6 +15,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Vatech.EzDent.Sdk\Vatech.EzDent.Sdk.csproj" />
+    <ProjectReference Include="..\..\src\Vatech.EzDent.LocalBridge\Vatech.EzDent.LocalBridge.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="TestData\linkage.golden.xml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

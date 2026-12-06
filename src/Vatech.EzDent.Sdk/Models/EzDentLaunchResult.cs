@@ -11,6 +11,11 @@ namespace Vatech.EzDent.Sdk.Models
         public bool Success { get; set; }
 
         /// <summary>
+        /// Categorized error code when <see cref="Success"/> is <c>false</c>.
+        /// </summary>
+        public EzDentLaunchErrorCode ErrorCode { get; set; } = EzDentLaunchErrorCode.None;
+
+        /// <summary>
         /// Full path to the loader executable that was invoked.
         /// </summary>
         public string? LoaderPath { get; set; }

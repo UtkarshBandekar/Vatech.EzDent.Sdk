@@ -1,15 +1,86 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Win32;
 using Vatech.EzDent.LocalBridge;
 using Vatech.EzDent.Sdk.Models;
+using Vatech.EzDent.Sdk.Security;
 using Vatech.EzDent.Sdk.Services;
 
-// Support CLI utility modes: --register-uri, --unregister-uri, --uri "vatech-ezdent://open?..."
+// 1. One-time elevated Bin ACL setup: --grant-access [--bin "C:\...\Bin"]
+if (args.Contains("--grant-access", StringComparer.OrdinalIgnoreCase))
+{
+    var binOverride = GetArgValue(args, "--bin");
+
+    if (OperatingSystem.IsWindows() && !EzDentPermissions.IsCurrentProcessElevated())
+    {
+        if (args.Contains("--elevated", StringComparer.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine("Elevation failed; run from an Administrator prompt.");
+            Environment.ExitCode = 1;
+            return;
+        }
+
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            Console.Error.WriteLine("Unable to determine executable path for elevation.");
+            Environment.ExitCode = 1;
+            return;
+        }
+
+        var relaunchArgs = "--grant-access --elevated" +
+                           (!string.IsNullOrWhiteSpace(binOverride) ? $" --bin \"{binOverride}\"" : string.Empty);
+
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = relaunchArgs,
+                UseShellExecute = true,
+                Verb = "runas"
+            });
+            proc?.WaitForExit();
+            Environment.ExitCode = proc?.ExitCode ?? 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"UAC elevation was cancelled or failed: {ex.Message}");
+            Environment.ExitCode = 1;
+        }
+
+        return;
+    }
+
+    var aclResult = EzDentPermissions.GrantBinFolderAccess(binOverride);
+    Console.WriteLine(aclResult.Message);
+    Environment.ExitCode = aclResult.Success ? 0 : 1;
+    return;
+}
+
+// 2. Windows Startup registration (per-user HKCU Run key, runs compiled exe rather than dotnet run)
+if (args.Contains("--install-startup", StringComparer.OrdinalIgnoreCase))
+{
+    InstallStartupEntry();
+    return;
+}
+
+if (args.Contains("--uninstall-startup", StringComparer.OrdinalIgnoreCase))
+{
+    UninstallStartupEntry();
+    return;
+}
+
+// 3. Optional URI protocol registration / invocation
 if (args.Contains("--register-uri", StringComparer.OrdinalIgnoreCase))
 {
     var exePath = Environment.ProcessPath ?? AppContext.BaseDirectory;
     UriProtocolRegistrar.Register(exePath);
-    Console.WriteLine($"Registered '{UriProtocolRegistrar.SchemeName}://' URI protocol for '{exePath}'.");
+    Console.WriteLine($"Registered '{UriProtocolRegistrar.SchemeName}://' URI protocol.");
     return;
 }
 
@@ -27,11 +98,19 @@ if (uriArgIndex >= 0 && uriArgIndex + 1 < args.Length)
     return;
 }
 
+// 4. Local HTTP Bridge Server (secure by default)
 var builder = WebApplication.CreateBuilder(args);
 
 var listenUrl = builder.Configuration["Bridge:ListenUrl"] ?? "http://127.0.0.1:47892";
-var allowedOrigins = builder.Configuration.GetSection("Bridge:AllowedOrigins").Get<string[]>() ?? new[] { "*" };
-var configuredApiKey = builder.Configuration["Bridge:ApiKey"];
+var allowedOrigins = (builder.Configuration.GetSection("Bridge:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
+    .Where(o => !string.IsNullOrWhiteSpace(o) && !string.Equals(o.Trim(), "*", StringComparison.Ordinal))
+    .Select(o => o.Trim().TrimEnd('/'))
+    .Distinct(StringComparer.OrdinalIgnoreCase)
+    .ToArray();
+
+var pairingToken = ResolveOrCreatePairingToken(builder.Configuration["Bridge:ApiKey"]);
+var enableExportEndpoints = builder.Configuration.GetValue("Bridge:EnableExportEndpoints", false);
+var explicitExportDirectory = builder.Configuration["Bridge:ExplicitExportDirectory"];
 var defaultBirthdayFormat = builder.Configuration["Bridge:DefaultBirthdayFormat"] ?? "dd/MM/yyyy";
 var defaultCleanup = builder.Configuration.GetValue("Bridge:CleanupLinkageXmlAfterLaunch", true);
 
@@ -46,11 +125,7 @@ builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
     {
-        if (allowedOrigins.Contains("*"))
-        {
-            policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
-        }
-        else
+        if (allowedOrigins.Length > 0)
         {
             policy.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod();
         }
@@ -60,27 +135,52 @@ builder.Services.AddCors(options =>
 builder.Services.AddSingleton<IEzDentClient, EzDentClient>();
 
 var app = builder.Build();
-app.UseCors();
+var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Vatech.EzDent.LocalBridge");
 
-// Optional API key middleware when Bridge:ApiKey is configured
-if (!string.IsNullOrWhiteSpace(configuredApiKey))
+// Enforce explicit origin & Chrome Private Network Access (PNA) preflight rules ONLY for configured allowedOrigins.
+app.Use(async (context, next) =>
 {
-    app.Use(async (context, next) =>
+    var origin = context.Request.Headers.Origin.ToString().TrimEnd('/');
+    if (!string.IsNullOrEmpty(origin))
     {
-        if (!string.Equals(context.Request.Path.Value, "/health", StringComparison.OrdinalIgnoreCase))
+        bool originAllowed = allowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase);
+        if (!originAllowed)
         {
-            if (!context.Request.Headers.TryGetValue("X-Bridge-Api-Key", out var provided) ||
-                !string.Equals(provided.ToString(), configuredApiKey, StringComparison.Ordinal))
-            {
-                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                await context.Response.WriteAsJsonAsync(new { error = "Invalid or missing X-Bridge-Api-Key header." });
-                return;
-            }
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { error = "Origin is not in Bridge:AllowedOrigins." });
+            return;
         }
 
-        await next();
-    });
-}
+        if (HttpMethods.IsOptions(context.Request.Method) &&
+            string.Equals(context.Request.Headers["Access-Control-Request-Private-Network"], "true", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.Headers["Access-Control-Allow-Private-Network"] = "true";
+        }
+    }
+
+    await next();
+});
+
+app.UseCors();
+
+// Mandatory pairing token / API key authentication for all endpoints except unprivileged /health ping.
+app.Use(async (context, next) =>
+{
+    if (!string.Equals(context.Request.Path.Value, "/health", StringComparison.OrdinalIgnoreCase) &&
+        !HttpMethods.IsOptions(context.Request.Method))
+    {
+        if (!context.Request.Headers.TryGetValue("X-Bridge-Api-Key", out var provided) ||
+            !FixedTimeEquals(provided.ToString(), pairingToken.Token))
+        {
+            logger.LogWarning("Rejected unauthorized request to {Path}", context.Request.Path.Value);
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await context.Response.WriteAsJsonAsync(new { error = "Invalid or missing X-Bridge-Api-Key header." });
+            return;
+        }
+    }
+
+    await next();
+});
 
 app.MapGet("/health", (IEzDentClient client) =>
 {
@@ -89,11 +189,7 @@ app.MapGet("/health", (IEzDentClient client) =>
     {
         status = "ok",
         installed = install.IsInstalled,
-        version = install.Version?.ToString(),
-        rootDirectory = install.RootDirectory,
-        binDirectory = install.BinDirectory,
-        preferredLoaderPath = install.PreferredLoaderPath,
-        exportDirectory = install.ExportDirectory
+        version = install.Version?.ToString()
     });
 });
 
@@ -122,18 +218,30 @@ app.MapPost("/api/patients/open", async (OpenPatientRequest request, IEzDentClie
     };
 
     var result = await client.OpenPatientAsync(patient, options, ct);
+
+    // Log status and error code only — never log patient names or demographics.
+    logger.LogInformation("OpenPatient completed: Success={Success}, ErrorCode={ErrorCode}", result.Success, result.ErrorCode);
+
     return result.Success ? Results.Ok(result) : Results.BadRequest(result);
 });
 
 app.MapGet("/api/exports/recent", (int? count, IEzDentClient client) =>
 {
-    var install = client.DiscoverInstallation();
-    if (string.IsNullOrWhiteSpace(install.ExportDirectory) || !Directory.Exists(install.ExportDirectory))
+    if (!enableExportEndpoints)
     {
-        return Results.Ok(new { exportDirectory = install.ExportDirectory, files = Array.Empty<object>() });
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
 
-    using var watcher = new EzDentExportWatcher(install.ExportDirectory);
+    var exportDir = !string.IsNullOrWhiteSpace(explicitExportDirectory)
+        ? explicitExportDirectory
+        : client.DiscoverInstallation().ExportDirectory;
+
+    if (string.IsNullOrWhiteSpace(exportDir) || !Directory.Exists(exportDir))
+    {
+        return Results.Ok(new { files = Array.Empty<object>() });
+    }
+
+    using var watcher = new EzDentExportWatcher(exportDir);
     var files = watcher.GetRecentExports(Math.Clamp(count ?? 20, 1, 100))
         .Select(f => new
         {
@@ -142,22 +250,30 @@ app.MapGet("/api/exports/recent", (int? count, IEzDentClient client) =>
             lastWriteTimeUtc = f.LastWriteTimeUtc
         });
 
-    return Results.Ok(new { exportDirectory = install.ExportDirectory, files });
+    return Results.Ok(new { files });
 });
 
 app.MapGet("/api/exports/file", (string name, IEzDentClient client) =>
 {
-    var install = client.DiscoverInstallation();
-    if (string.IsNullOrWhiteSpace(install.ExportDirectory))
+    if (!enableExportEndpoints)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    var exportDir = !string.IsNullOrWhiteSpace(explicitExportDirectory)
+        ? explicitExportDirectory
+        : client.DiscoverInstallation().ExportDirectory;
+
+    if (string.IsNullOrWhiteSpace(exportDir))
     {
         return Results.NotFound(new { error = "EzDent-i export directory is not configured." });
     }
 
     var safeFileName = Path.GetFileName(name);
-    var fullPath = Path.Combine(install.ExportDirectory, safeFileName);
+    var fullPath = Path.Combine(exportDir, safeFileName);
     if (!File.Exists(fullPath))
     {
-        return Results.NotFound(new { error = $"File '{safeFileName}' was not found." });
+        return Results.NotFound(new { error = "Requested export file was not found." });
     }
 
     var ext = Path.GetExtension(safeFileName).ToLowerInvariant();
@@ -175,31 +291,99 @@ app.MapGet("/api/exports/file", (string name, IEzDentClient client) =>
 });
 
 Console.WriteLine($"Vatech EzDent-i Local Bridge listening on {listenUrl}");
+Console.WriteLine($"AllowedOrigins configured: {(allowedOrigins.Length == 0 ? "(none - cross-origin browser requests blocked)" : string.Join(", ", allowedOrigins))}");
+Console.WriteLine($"Export endpoints enabled: {enableExportEndpoints}");
+Console.WriteLine($"Pairing token file: {pairingToken.TokenFilePath ?? "(configured in appsettings.json)"}");
 app.Run();
 
-static async Task HandleProtocolUriAsync(string rawUri)
+static (string Token, string? TokenFilePath) ResolveOrCreatePairingToken(string? configuredKey)
 {
-    if (!Uri.TryCreate(rawUri, UriKind.Absolute, out var uri))
+    if (!string.IsNullOrWhiteSpace(configuredKey))
     {
-        Console.Error.WriteLine($"Invalid URI: {rawUri}");
+        return (configuredKey.Trim(), null);
+    }
+
+    var dir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Vatech.EzDent.LocalBridge");
+    Directory.CreateDirectory(dir);
+    var tokenFile = Path.Combine(dir, "pairing-token.txt");
+
+    if (File.Exists(tokenFile))
+    {
+        var existing = File.ReadAllText(tokenFile).Trim();
+        if (!string.IsNullOrWhiteSpace(existing))
+        {
+            return (existing, tokenFile);
+        }
+    }
+
+    var bytes = RandomNumberGenerator.GetBytes(32);
+    var generated = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    File.WriteAllText(tokenFile, generated);
+    return (generated, tokenFile);
+}
+
+static bool FixedTimeEquals(string a, string b)
+{
+    var left = Encoding.UTF8.GetBytes(a);
+    var right = Encoding.UTF8.GetBytes(b);
+    return CryptographicOperations.FixedTimeEquals(left, right);
+}
+
+static string? GetArgValue(string[] args, string flag)
+{
+    var idx = Array.FindIndex(args, a => string.Equals(a, flag, StringComparison.OrdinalIgnoreCase));
+    return (idx >= 0 && idx + 1 < args.Length) ? args[idx + 1] : null;
+}
+
+static void InstallStartupEntry()
+{
+    if (!OperatingSystem.IsWindows())
+    {
+        Console.Error.WriteLine("Startup registration is only supported on Windows.");
         return;
     }
 
-    var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
-    DateTime? dob = DateTime.TryParse(query["dob"], out var parsedDob) ? parsedDob : null;
-    Enum.TryParse<EzDentGender>(query["gender"], ignoreCase: true, out var gender);
-
-    var patient = new EzDentPatient
+    var exePath = Environment.ProcessPath;
+    if (string.IsNullOrWhiteSpace(exePath) || exePath.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase))
     {
-        ChartNumber = query["chartNumber"] ?? string.Empty,
-        FirstName = query["firstName"] ?? string.Empty,
-        LastName = query["lastName"] ?? string.Empty,
-        Birthday = dob,
-        Gender = gender,
-        Phone = query["phone"],
-        Mobile = query["mobile"],
-        Address = query["address"]
-    };
+        Console.Error.WriteLine("Publish/build Vatech.EzDent.LocalBridge.exe first; do not register 'dotnet run' at startup.");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    using var runKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+    runKey.SetValue("VatechEzDentLocalBridge", $"\"{exePath}\"");
+    Console.WriteLine($"Registered Windows startup entry for '{exePath}'.");
+}
+
+static void UninstallStartupEntry()
+{
+    if (!OperatingSystem.IsWindows())
+    {
+        return;
+    }
+
+    using var runKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+    runKey?.DeleteValue("VatechEzDentLocalBridge", throwOnMissingValue: false);
+    Console.WriteLine("Removed Windows startup entry.");
+}
+
+static async Task HandleProtocolUriAsync(string rawUri)
+{
+    if (!UriProtocolHandler.TryParseAndValidate(rawUri, out var patient, out var validationError) || patient == null)
+    {
+        Console.Error.WriteLine($"Rejected protocol URI: {validationError}");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    if (!UriProtocolHandler.ConfirmLaunch(patient))
+    {
+        Console.WriteLine("EzDent-i launch cancelled by user.");
+        return;
+    }
 
     var client = new EzDentClient();
     var result = await client.OpenPatientAsync(patient, new EzDentLaunchOptions
@@ -209,7 +393,8 @@ static async Task HandleProtocolUriAsync(string rawUri)
 
     if (!result.Success)
     {
-        Console.Error.WriteLine(result.ErrorMessage);
+        Console.Error.WriteLine($"Launch failed ({result.ErrorCode}): {result.ErrorMessage}");
+        Environment.ExitCode = 1;
     }
 }
 

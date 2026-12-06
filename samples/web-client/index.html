@@ -19,6 +19,10 @@
   <p>Connects your web PMS frontend to <code>Vatech.EzDent.LocalBridge</code> on the clinic laptop.</p>
 
   <div class="card">
+    <div class="grid" style="margin-bottom: 0.75rem;">
+      <label for="apiKey">Pairing Token / API Key</label>
+      <input id="apiKey" placeholder="Paste pairing-token.txt value" />
+    </div>
     <button id="btnHealth" class="secondary">Check Local Bridge Status</button>
     <button id="btnExports" class="secondary">List Recent X-Ray Exports</button>
     <pre id="statusOutput">Click "Check Local Bridge Status" to verify EzDent-i on this PC...</pre>
@@ -55,12 +59,15 @@
   <script type="module">
     import { EzDentWebBridgeClient } from "./vatech-ezdent-bridge.js";
 
-    const bridge = new EzDentWebBridgeClient({ baseUrl: "http://127.0.0.1:47892" });
+    const getClient = () => new EzDentWebBridgeClient({
+      baseUrl: "http://127.0.0.1:47892",
+      apiKey: document.getElementById("apiKey").value.trim()
+    });
     const out = document.getElementById("statusOutput");
 
     document.getElementById("btnHealth").addEventListener("click", async () => {
       try {
-        const health = await bridge.getHealth();
+        const health = await getClient().getHealth();
         out.textContent = JSON.stringify(health, null, 2);
       } catch (err) {
         out.textContent = `Error: ${err.message}\nMake sure Vatech.EzDent.LocalBridge is running on this laptop.`;
@@ -69,7 +76,7 @@
 
     document.getElementById("btnExports").addEventListener("click", async () => {
       try {
-        const exportsData = await bridge.getRecentExports(10);
+        const exportsData = await getClient().getRecentExports(10);
         out.textContent = JSON.stringify(exportsData, null, 2);
       } catch (err) {
         out.textContent = `Error: ${err.message}`;
@@ -78,7 +85,7 @@
 
     document.getElementById("btnOpen").addEventListener("click", async () => {
       try {
-        const result = await bridge.openPatient({
+        const result = await getClient().openPatient({
           chartNumber: document.getElementById("chartNumber").value.trim(),
           firstName: document.getElementById("firstName").value.trim(),
           lastName: document.getElementById("lastName").value.trim(),

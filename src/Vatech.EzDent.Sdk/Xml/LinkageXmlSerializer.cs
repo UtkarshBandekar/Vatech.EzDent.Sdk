@@ -22,8 +22,12 @@ namespace Vatech.EzDent.Sdk.Xml
         /// </summary>
         /// <param name="patient">The patient demographics to serialize.</param>
         /// <param name="birthdayFormat">Date format string for <c>&lt;Birthday&gt;</c> (default <c>dd/MM/yyyy</c>).</param>
+        /// <param name="encodingName">XML encoding name (default <c>utf-8</c>).</param>
         /// <returns>Formatted XML string.</returns>
-        public static string Serialize(EzDentPatient patient, string birthdayFormat = "dd/MM/yyyy")
+        public static string Serialize(
+            EzDentPatient patient,
+            string birthdayFormat = "dd/MM/yyyy",
+            string encodingName = "utf-8")
         {
             if (patient == null)
             {
@@ -34,6 +38,8 @@ namespace Vatech.EzDent.Sdk.Xml
             {
                 birthdayFormat = "dd/MM/yyyy";
             }
+
+            var encoding = ResolveEncoding(encodingName);
 
             var patientElement = new XElement(
                 "Patient",
@@ -68,14 +74,30 @@ namespace Vatech.EzDent.Sdk.Xml
             }
 
             var document = new XDocument(
-                new XDeclaration("1.0", "utf-8", null),
+                new XDeclaration("1.0", encoding.WebName, null),
                 new XElement("LinkageParameter", patientElement));
 
-            using (var writer = new Utf8StringWriter())
+            using (var writer = new EncodedStringWriter(encoding))
             {
                 document.Save(writer, SaveOptions.None);
                 return writer.ToString();
             }
+        }
+
+        /// <summary>
+        /// Resolves a text <see cref="Encoding"/> by name, defaulting to UTF-8 without BOM.
+        /// </summary>
+        public static Encoding ResolveEncoding(string? encodingName)
+        {
+            var trimmed = encodingName?.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed) ||
+                string.Equals(trimmed, "utf-8", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, "utf8", StringComparison.OrdinalIgnoreCase))
+            {
+                return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            }
+
+            return Encoding.GetEncoding(trimmed!);
         }
 
         /// <summary>
@@ -133,9 +155,14 @@ namespace Vatech.EzDent.Sdk.Xml
             return string.IsNullOrWhiteSpace(value) ? null : value;
         }
 
-        private sealed class Utf8StringWriter : StringWriter
+        private sealed class EncodedStringWriter : StringWriter
         {
-            public override Encoding Encoding => new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            public EncodedStringWriter(Encoding encoding)
+            {
+                Encoding = encoding;
+            }
+
+            public override Encoding Encoding { get; }
         }
     }
 }

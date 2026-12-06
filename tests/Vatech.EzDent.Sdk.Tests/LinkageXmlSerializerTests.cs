@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Xml.Linq;
 using Vatech.EzDent.Sdk.Models;
 using Vatech.EzDent.Sdk.Xml;
@@ -9,15 +10,15 @@ namespace Vatech.EzDent.Sdk.Tests;
 public sealed class LinkageXmlSerializerTests
 {
     [Fact]
-    public void Serialize_ProducesExpectedLinkageParameterSchema()
+    public void Serialize_MatchesGoldenXmlFixture()
     {
         var patient = new EzDentPatient
         {
-            ChartNumber = "CH-42",
+            ChartNumber = "123",
             FirstName = "John",
             LastName = "Smith",
             Birthday = new DateTime(1972, 12, 18),
-            Address = "123 Main St",
+            Address = "123 Main St, Salem, OR",
             ZipCode = "97302",
             Phone = "(503)363-5432",
             Mobile = "(503)215-3215",
@@ -25,31 +26,24 @@ public sealed class LinkageXmlSerializerTests
             Gender = EzDentGender.Male
         };
 
-        var xml = LinkageXmlSerializer.Serialize(patient);
-        var doc = XDocument.Parse(xml);
+        var actualXml = NormalizeLineEndings(LinkageXmlSerializer.Serialize(patient));
+        var goldenPath = Path.Combine(AppContext.BaseDirectory, "TestData", "linkage.golden.xml");
+        var goldenXml = NormalizeLineEndings(File.ReadAllText(goldenPath));
 
-        Assert.Equal("LinkageParameter", doc.Root?.Name.LocalName);
-        var patientEl = doc.Root?.Element("Patient");
-        Assert.NotNull(patientEl);
-        Assert.Equal("Smith", patientEl!.Attribute("LastName")?.Value);
-        Assert.Equal("John", patientEl.Attribute("FirstName")?.Value);
-        Assert.Equal("CH-42", patientEl.Attribute("ChartNumber")?.Value);
-        Assert.Equal("18/12/1972", patientEl.Element("Birthday")?.Value);
-        Assert.Equal("Male", patientEl.Element("Gender")?.Value);
-        Assert.Equal("123456789", patientEl.Element("SocialID")?.Value);
+        Assert.Equal(goldenXml, actualXml);
     }
 
     [Fact]
-    public void SerializeAndDeserialize_PreservesSpecialCharactersAndFields()
+    public void SerializeAndDeserialize_PreservesMarathiDevanagariAndApostrophe()
     {
         var patient = new EzDentPatient
         {
-            ChartNumber = "P&001",
-            FirstName = "Aarav",
-            LastName = "O'Connor",
+            ChartNumber = "P-404",
+            FirstName = "आरव",
+            LastName = "D'Souza",
             Birthday = new DateTime(1995, 3, 9),
             Gender = EzDentGender.Female,
-            Address = "Flat 4 <East> & Wing",
+            Address = "साने गुरुजी मार्ग & फ्लॅट <4>",
             Mobile = "+91-9876543210"
         };
 
@@ -57,11 +51,19 @@ public sealed class LinkageXmlSerializerTests
         var roundTripped = LinkageXmlSerializer.Deserialize(xml);
 
         Assert.Equal(patient.ChartNumber, roundTripped.ChartNumber);
-        Assert.Equal(patient.FirstName, roundTripped.FirstName);
-        Assert.Equal(patient.LastName, roundTripped.LastName);
+        Assert.Equal("आरव", roundTripped.FirstName);
+        Assert.Equal("D'Souza", roundTripped.LastName);
         Assert.Equal(patient.Birthday, roundTripped.Birthday);
         Assert.Equal(patient.Gender, roundTripped.Gender);
         Assert.Equal(patient.Address, roundTripped.Address);
         Assert.Equal(patient.Mobile, roundTripped.Mobile);
+
+        var doc = XDocument.Parse(xml);
+        Assert.Equal("utf-8", doc.Declaration?.Encoding);
+    }
+
+    private static string NormalizeLineEndings(string text)
+    {
+        return text.Replace("\r\n", "\n").Trim();
     }
 }

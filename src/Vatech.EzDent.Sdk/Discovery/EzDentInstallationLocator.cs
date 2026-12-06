@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Vatech.EzDent.Sdk.Abstractions;
 using Vatech.EzDent.Sdk.Models;
 
 namespace Vatech.EzDent.Sdk.Discovery
@@ -13,8 +14,20 @@ namespace Vatech.EzDent.Sdk.Discovery
     /// </summary>
     public static class EzDentInstallationLocator
     {
-        private const string E2RegistryPath = @"SOFTWARE\Ewoosoft\E2";
-        private const string E2ExportRegistryPath = @"Software\Ewoosoft\E2_Export";
+        /// <summary>
+        /// Registry subkey under HKLM (both 32-bit and 64-bit views) for EzDent-i.
+        /// </summary>
+        public const string E2RegistryPath = @"SOFTWARE\Ewoosoft\E2";
+
+        /// <summary>
+        /// Registry subkey under HKLM for Vatech Common File Manager (<c>FMData</c>).
+        /// </summary>
+        public const string FmRegistryPath = @"SOFTWARE\Ewoosoft\Common\FM";
+
+        /// <summary>
+        /// Registry subkey under HKCU storing the configured export path.
+        /// </summary>
+        public const string E2ExportRegistryPath = @"Software\Ewoosoft\E2_Export";
 
         /// <summary>
         /// Standard loader executable for EzDent-i v3.0.0 and newer.
@@ -52,24 +65,27 @@ namespace Vatech.EzDent.Sdk.Discovery
         /// Attempts to locate the EzDent-i installation on the local Windows workstation.
         /// </summary>
         /// <param name="customBinOrRootDirectory">Optional explicit root or <c>Bin</c> directory override.</param>
-        public static EzDentInstallation Discover(string? customBinOrRootDirectory = null)
+        /// <param name="registryReader">Optional registry reader abstraction (primarily for testing).</param>
+        public static EzDentInstallation Discover(string? customBinOrRootDirectory = null, IRegistryReader? registryReader = null)
         {
             var installation = new EzDentInstallation();
+            var isExplicitOverride = !string.IsNullOrWhiteSpace(customBinOrRootDirectory);
 
-            if (!string.IsNullOrWhiteSpace(customBinOrRootDirectory))
+            if (isExplicitOverride)
             {
                 PopulateFromPath(installation, customBinOrRootDirectory!);
             }
 
 #if NET5_0_OR_GREATER
-            if (OperatingSystem.IsWindows())
+            bool isWindows = OperatingSystem.IsWindows();
 #else
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 #endif
+            if (registryReader != null || isWindows)
             {
-                TryPopulateFromRegistry(installation);
+                TryPopulateFromRegistry(installation, registryReader ?? new WindowsRegistryReader(), allowOverwritePaths: !isExplicitOverride);
 
-                if (string.IsNullOrWhiteSpace(installation.BinDirectory))
+                if (string.IsNullOrWhiteSpace(installation.BinDirectory) && !isExplicitOverride && isWindows)
                 {
                     foreach (var candidateRoot in GetCandidateInstallRoots())
                     {
@@ -88,68 +104,105 @@ namespace Vatech.EzDent.Sdk.Discovery
             return installation;
         }
 
-#if NET5_0_OR_GREATER
-        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-#endif
-        private static void TryPopulateFromRegistry(EzDentInstallation installation)
+        /// <summary>
+        /// Normalizes forward-slash Windows paths (such as <c>C:/xray</c> stored in <c>E2_Export\ExportPath</c>)
+        /// to platform directory separators without a trailing separator.
+        /// </summary>
+        public static string NormalizePath(string rawPath)
         {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return string.Empty;
+            }
+
+            var normalized = rawPath.Trim().Replace('/', Path.DirectorySeparatorChar);
+            var root = Path.GetPathRoot(normalized);
+            if (!string.IsNullOrEmpty(root) && string.Equals(normalized, root, StringComparison.OrdinalIgnoreCase))
+            {
+                return normalized;
+            }
+
+            return normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        private static void TryPopulateFromRegistry(EzDentInstallation installation, IRegistryReader registryReader, bool allowOverwritePaths)
+        {
+#pragma warning disable CA1416 // WindowsRegistryReader checks OperatingSystem.IsWindows(); enum values are safe for injected test doubles.
             try
             {
                 foreach (var view in new[] { RegistryView.Registry32, RegistryView.Registry64 })
                 {
-                    using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
-                    using (var e2Key = baseKey.OpenSubKey(E2RegistryPath))
+                    var e2Values = registryReader.ReadSubKeyValues(RegistryHive.LocalMachine, view, E2RegistryPath);
+                    if (e2Values != null)
                     {
-                        if (e2Key == null)
+                        if (allowOverwritePaths &&
+                            string.IsNullOrWhiteSpace(installation.BinDirectory) &&
+                            e2Values.TryGetValue("InstalledDirectory", out var rawDir) &&
+                            rawDir is string installedDir &&
+                            !string.IsNullOrWhiteSpace(installedDir))
                         {
-                            continue;
-                        }
-
-                        var installedDir = e2Key.GetValue("InstalledDirectory") as string;
-                        if (string.IsNullOrWhiteSpace(installation.BinDirectory) && !string.IsNullOrWhiteSpace(installedDir))
-                        {
-                            PopulateFromPath(installation, installedDir!);
+                            PopulateFromPath(installation, installedDir);
                         }
 
                         if (installation.Version == null)
                         {
-                            installation.Version = TryReadVersion(e2Key);
+                            installation.Version = TryReadVersion(e2Values);
                         }
+                    }
 
-                        if (!string.IsNullOrWhiteSpace(installation.BinDirectory) && installation.Version != null)
+                    if (string.IsNullOrWhiteSpace(installation.FmDataFilesDirectory))
+                    {
+                        var fmValues = registryReader.ReadSubKeyValues(RegistryHive.LocalMachine, view, FmRegistryPath);
+                        if (fmValues != null &&
+                            fmValues.TryGetValue("InstalledDirectory", out var rawFmDir) &&
+                            rawFmDir is string fmDir &&
+                            !string.IsNullOrWhiteSpace(fmDir))
                         {
-                            break;
+                            var normalizedFm = NormalizePath(fmDir);
+                            var fmFiles = Path.Combine(normalizedFm, "FMData", "Files");
+                            if (Directory.Exists(fmFiles))
+                            {
+                                installation.FmDataFilesDirectory = fmFiles;
+                            }
                         }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(installation.BinDirectory) &&
+                        installation.Version != null &&
+                        !string.IsNullOrWhiteSpace(installation.FmDataFilesDirectory))
+                    {
+                        break;
                     }
                 }
 
                 if (string.IsNullOrWhiteSpace(installation.ExportDirectory))
                 {
-                    using (var exportKey = Registry.CurrentUser.OpenSubKey(E2ExportRegistryPath))
+                    var exportValues = registryReader.ReadSubKeyValues(RegistryHive.CurrentUser, RegistryView.Default, E2ExportRegistryPath);
+                    if (exportValues != null &&
+                        exportValues.TryGetValue("ExportPath", out var rawExport) &&
+                        rawExport is string exportPath &&
+                        !string.IsNullOrWhiteSpace(exportPath))
                     {
-                        var exportPath = exportKey?.GetValue("ExportPath") as string;
-                        if (!string.IsNullOrWhiteSpace(exportPath))
-                        {
-                            installation.ExportDirectory = NormalizePath(exportPath!);
-                        }
+                        installation.ExportDirectory = NormalizePath(exportPath);
                     }
                 }
             }
             catch
             {
-                // Registry access may be restricted in hardened environments; fall back to filesystem discovery.
+                // Registry access may be restricted; fall back to filesystem discovery.
             }
+#pragma warning restore CA1416
         }
 
-#if NET5_0_OR_GREATER
-        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-#endif
-        private static Version? TryReadVersion(RegistryKey key)
+        private static Version? TryReadVersion(IReadOnlyDictionary<string, object?> values)
         {
-            if (TryReadInt(key.GetValue("Major Version"), out var major) &&
-                TryReadInt(key.GetValue("Minor Version"), out var minor))
+            values.TryGetValue("Major Version", out var majorObj);
+            values.TryGetValue("Minor Version", out var minorObj);
+            values.TryGetValue("Build Version", out var buildObj);
+
+            if (TryReadInt(majorObj, out var major) && TryReadInt(minorObj, out var minor))
             {
-                TryReadInt(key.GetValue("Build Version"), out var build);
+                TryReadInt(buildObj, out var build);
                 return new Version(major, minor, build);
             }
 
@@ -191,6 +244,12 @@ namespace Vatech.EzDent.Sdk.Discovery
             installation.LegacyLoaderPath = ExistingFileOrNull(binCandidate, LegacyLoaderExe);
             installation.BridgeExecutablePath = ExistingFileOrNull(binCandidate, BridgeExe);
             installation.MainExecutablePath = ExistingFileOrNull(binCandidate, MainExe);
+
+            var cacheImages = Path.Combine(rootCandidate, "Cache", "Images");
+            if (Directory.Exists(cacheImages))
+            {
+                installation.CacheImagesDirectory = cacheImages;
+            }
         }
 
         private static IEnumerable<string> GetCandidateInstallRoots()
@@ -235,11 +294,6 @@ namespace Vatech.EzDent.Sdk.Discovery
         {
             var fullPath = Path.Combine(directory, fileName);
             return File.Exists(fullPath) ? fullPath : null;
-        }
-
-        private static string NormalizePath(string rawPath)
-        {
-            return rawPath.Trim().Replace('/', Path.DirectorySeparatorChar).TrimEnd(Path.DirectorySeparatorChar);
         }
     }
 }
