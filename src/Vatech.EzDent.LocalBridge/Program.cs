@@ -56,7 +56,7 @@ if (args.Contains("--grant-access", StringComparer.OrdinalIgnoreCase))
         return;
     }
 
-    var aclResult = EzDentPermissions.GrantBinFolderAccess(binOverride);
+    var aclResult = EzDentPermissions.GrantLinkageFileAccess(binOverride);
     Console.WriteLine(aclResult.Message);
     Environment.ExitCode = aclResult.Success ? 0 : 1;
     return;

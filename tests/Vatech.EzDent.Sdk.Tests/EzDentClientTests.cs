@@ -25,7 +25,7 @@ public sealed class EzDentClientTests : IDisposable
     }
 
     [Fact]
-    public async Task OpenPatientAsync_WritesLinkageXmlInvokesLoaderAndDeletesAfterLoaderExits()
+    public async Task OpenPatientAsync_ReturnsImmediatelyRespectsMinimumDelayAndEmptiesFileInBackground()
     {
         var loaderPath = Path.Combine(_binDir, EzDentInstallationLocator.StandardLoaderExe);
         await File.WriteAllTextAsync(loaderPath, "stub");
@@ -34,6 +34,7 @@ public sealed class EzDentClientTests : IDisposable
         var runner = new FakeProcessRunner(handle);
         var client = new EzDentClient(runner);
 
+        var sw = Stopwatch.StartNew();
         var result = await client.OpenPatientAsync(
             new EzDentPatient
             {
@@ -47,8 +48,10 @@ public sealed class EzDentClientTests : IDisposable
             {
                 CustomBinDirectory = _binDir,
                 CleanupLinkageXmlAfterLaunch = true,
+                CleanupMinimumDelayMs = 250,
                 CleanupTimeoutMs = 2000
             });
+        sw.Stop();
 
         Assert.True(result.Success);
         Assert.Equal(EzDentLaunchErrorCode.None, result.ErrorCode);
@@ -58,10 +61,66 @@ public sealed class EzDentClientTests : IDisposable
         Assert.Equal(loaderPath, runner.LastStartInfo!.FileName);
         Assert.Equal(_binDir, runner.LastStartInfo.WorkingDirectory);
 
-        // Once the loader exited, linkage.xml must already be cleaned up.
-        Assert.False(File.Exists(Path.Combine(_binDir, "linkage.xml")));
-        Assert.Contains("ChartNumber=\"1001\"", result.GeneratedXml);
-        Assert.Contains("21/07/1990", result.GeneratedXml);
+        // Returns immediately without blocking on CleanupMinimumDelayMs.
+        var linkagePath = Path.Combine(_binDir, "linkage.xml");
+        Assert.True(File.Exists(linkagePath));
+        Assert.Contains("ChartNumber=\"1001\"", await File.ReadAllTextAsync(linkagePath));
+
+        // After the minimum delay passes, linkage.xml still exists and is emptied (not deleted).
+        await Task.Delay(500);
+        Assert.True(File.Exists(linkagePath));
+        Assert.Equal(string.Empty, await File.ReadAllTextAsync(linkagePath));
+    }
+
+    [Fact]
+    public async Task OpenPatientAsync_SecondLaunchCancelsPendingCleanupFromFirstLaunch()
+    {
+        var loaderPath = Path.Combine(_binDir, EzDentInstallationLocator.StandardLoaderExe);
+        await File.WriteAllTextAsync(loaderPath, "stub");
+
+        var client = new EzDentClient(new FakeProcessRunner(new FakeProcessHandle(10, hasExited: true)));
+
+        await client.OpenPatientAsync(
+            new EzDentPatient { ChartNumber = "FIRST", FirstName = "One", LastName = "Patient" },
+            new EzDentLaunchOptions
+            {
+                CustomBinDirectory = _binDir,
+                CleanupLinkageXmlAfterLaunch = true,
+                CleanupMinimumDelayMs = 250,
+                CleanupTimeoutMs = 1000
+            });
+
+        await Task.Delay(50);
+
+        await client.OpenPatientAsync(
+            new EzDentPatient { ChartNumber = "SECOND", FirstName = "Two", LastName = "Patient" },
+            new EzDentLaunchOptions
+            {
+                CustomBinDirectory = _binDir,
+                CleanupLinkageXmlAfterLaunch = false
+            });
+
+        // Wait past the first launch's 250 ms minimum delay; its cancelled cleanup must NOT clear SECOND.
+        await Task.Delay(400);
+        var linkageContent = await File.ReadAllTextAsync(Path.Combine(_binDir, "linkage.xml"));
+        Assert.Contains("ChartNumber=\"SECOND\"", linkageContent);
+    }
+
+    [Fact]
+    public async Task ClearLinkageXml_OverwritesFileWithoutDeletingIt()
+    {
+        var loaderPath = Path.Combine(_binDir, EzDentInstallationLocator.StandardLoaderExe);
+        await File.WriteAllTextAsync(loaderPath, "stub");
+
+        var linkagePath = Path.Combine(_binDir, "linkage.xml");
+        await File.WriteAllTextAsync(linkagePath, "<LinkageParameter/>");
+
+        var client = new EzDentClient(new FakeProcessRunner(new FakeProcessHandle(1, true)));
+        var cleared = client.ClearLinkageXml(_binDir);
+
+        Assert.True(cleared);
+        Assert.True(File.Exists(linkagePath));
+        Assert.Equal(string.Empty, await File.ReadAllTextAsync(linkagePath));
     }
 
     [Fact]
@@ -102,7 +161,7 @@ public sealed class EzDentClientTests : IDisposable
     }
 
     [Fact]
-    public async Task OpenPatientAsync_WhenLoaderFailsToStart_ReturnsLoaderStartFailedAndCleansXml()
+    public async Task OpenPatientAsync_WhenLoaderFailsToStart_ReturnsLoaderStartFailedAndEmptiesXml()
     {
         var loaderPath = Path.Combine(_binDir, EzDentInstallationLocator.StandardLoaderExe);
         await File.WriteAllTextAsync(loaderPath, "stub");
@@ -124,7 +183,9 @@ public sealed class EzDentClientTests : IDisposable
 
         Assert.False(result.Success);
         Assert.Equal(EzDentLaunchErrorCode.LoaderStartFailed, result.ErrorCode);
-        Assert.False(File.Exists(Path.Combine(_binDir, "linkage.xml")));
+        var linkagePath = Path.Combine(_binDir, "linkage.xml");
+        Assert.True(File.Exists(linkagePath));
+        Assert.Equal(string.Empty, await File.ReadAllTextAsync(linkagePath));
     }
 
     [Fact]
@@ -162,11 +223,11 @@ public sealed class EzDentClientTests : IDisposable
 
         var task1 = client.OpenPatientAsync(
             new EzDentPatient { ChartNumber = "C-1", FirstName = "One", LastName = "Patient" },
-            new EzDentLaunchOptions { CustomBinDirectory = _binDir, CleanupTimeoutMs = 300 });
+            new EzDentLaunchOptions { CustomBinDirectory = _binDir, CleanupLinkageXmlAfterLaunch = false });
 
         var task2 = client.OpenPatientAsync(
             new EzDentPatient { ChartNumber = "C-2", FirstName = "Two", LastName = "Patient" },
-            new EzDentLaunchOptions { CustomBinDirectory = _binDir, CleanupTimeoutMs = 300 });
+            new EzDentLaunchOptions { CustomBinDirectory = _binDir, CleanupLinkageXmlAfterLaunch = false });
 
         var results = await Task.WhenAll(task1, task2);
 

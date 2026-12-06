@@ -15,7 +15,7 @@ namespace Vatech.EzDent.Sdk.Services
 {
     /// <summary>
     /// Default implementation of <see cref="IEzDentClient"/> using the Vatech <c>linkage.xml</c> bridge
-    /// with serialized locking and loader-aware cleanup.
+    /// with serialized locking and non-blocking background PHI cleanup.
     /// </summary>
     public sealed class EzDentClient : IEzDentClient
     {
@@ -26,6 +26,7 @@ namespace Vatech.EzDent.Sdk.Services
         private readonly IRegistryReader? _registryReader;
         private readonly object _historyGate = new object();
         private readonly List<RecentOpenedPatient> _recentPatients = new List<RecentOpenedPatient>();
+        private CancellationTokenSource? _pendingCleanup;
 
         /// <summary>
         /// Creates a new <see cref="EzDentClient"/> using the system process runner.
@@ -51,9 +52,16 @@ namespace Vatech.EzDent.Sdk.Services
         }
 
         /// <inheritdoc />
+        public GrantBinFolderAccessResult GrantLinkageFileAccess(string? customBinOrRootDirectory = null)
+        {
+            return EzDentPermissions.GrantLinkageFileAccess(customBinOrRootDirectory);
+        }
+
+        /// <inheritdoc />
+        [Obsolete("Use GrantLinkageFileAccess() instead.")]
         public GrantBinFolderAccessResult GrantBinFolderAccess(string? customBinOrRootDirectory = null)
         {
-            return EzDentPermissions.GrantBinFolderAccess(customBinOrRootDirectory);
+            return GrantLinkageFileAccess(customBinOrRootDirectory);
         }
 
         /// <inheritdoc />
@@ -138,7 +146,7 @@ namespace Vatech.EzDent.Sdk.Services
                     // Cross-process mutex may not be supported in some sandboxes; in-process SemaphoreSlim still serializes calls.
                 }
 
-                return await OpenPatientCoreAsync(patient, options, cancellationToken).ConfigureAwait(false);
+                return OpenPatientCore(patient, options, cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -166,7 +174,7 @@ namespace Vatech.EzDent.Sdk.Services
         }
 
         /// <inheritdoc />
-        public bool DeleteLinkageXml(string? customBinOrRootDirectory = null)
+        public bool ClearLinkageXml(string? customBinOrRootDirectory = null, string? emptyContent = null)
         {
             var installation = DiscoverInstallation(customBinOrRootDirectory);
             if (string.IsNullOrWhiteSpace(installation.BinDirectory))
@@ -175,7 +183,14 @@ namespace Vatech.EzDent.Sdk.Services
             }
 
             var linkageXmlPath = Path.Combine(installation.BinDirectory, LinkageXmlSerializer.LinkageFileName);
-            return TryDeleteFile(linkageXmlPath);
+            return TryClearFile(linkageXmlPath, emptyContent);
+        }
+
+        /// <inheritdoc />
+        [Obsolete("Use ClearLinkageXml() instead.")]
+        public bool DeleteLinkageXml(string? customBinOrRootDirectory = null)
+        {
+            return ClearLinkageXml(customBinOrRootDirectory);
         }
 
         /// <inheritdoc />
@@ -191,11 +206,16 @@ namespace Vatech.EzDent.Sdk.Services
             }
         }
 
-        private async Task<EzDentLaunchResult> OpenPatientCoreAsync(
+        private EzDentLaunchResult OpenPatientCore(
             EzDentPatient patient,
             EzDentLaunchOptions options,
             CancellationToken cancellationToken)
         {
+            // Cancel any pending background cleanup from an earlier launch before touching linkage.xml.
+            _pendingCleanup?.Cancel();
+            _pendingCleanup?.Dispose();
+            _pendingCleanup = null;
+
             var installation = DiscoverInstallation(options.CustomBinDirectory);
             var loaderPath = ResolveLoaderPath(installation, options);
             var binDirectory = !string.IsNullOrWhiteSpace(options.CustomBinDirectory)
@@ -233,7 +253,7 @@ namespace Vatech.EzDent.Sdk.Services
                     LinkageXmlPath = linkageXmlPath,
                     GeneratedXml = xml,
                     ErrorMessage = $"Permission denied writing '{linkageXmlPath}'. " +
-                                   "Run GrantBinFolderAccess() (or --grant-access) once as Administrator so standard users can write to the Bin folder. " +
+                                   "Run GrantLinkageFileAccess() (or --grant-access) once as Administrator so standard users can overwrite linkage.xml. " +
                                    $"Details: {ex.Message}"
                 };
             }
@@ -276,7 +296,7 @@ namespace Vatech.EzDent.Sdk.Services
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
                 processHandle?.Dispose();
-                TryDeleteFile(linkageXmlPath);
+                TryClearFile(linkageXmlPath, options.CleanupEmptyContent);
 
                 return new EzDentLaunchResult
                 {
@@ -289,18 +309,37 @@ namespace Vatech.EzDent.Sdk.Services
                 };
             }
 
-            try
-            {
-                RecordOpenedPatient(patient);
+            RecordOpenedPatient(patient);
 
-                if (options.CleanupLinkageXmlAfterLaunch)
+            if (options.CleanupLinkageXmlAfterLaunch)
+            {
+                var minDelayMs = options.CleanupMinimumDelayMs >= 0 ? options.CleanupMinimumDelayMs : 0;
+                var timeoutMs = options.CleanupTimeoutMs > 0 ? Math.Max(options.CleanupTimeoutMs, minDelayMs) : Math.Max(15000, minDelayMs);
+                var clearContent = options.CleanupEmptyContent ?? string.Empty;
+
+                var cts = new CancellationTokenSource();
+                _pendingCleanup = cts;
+                var handle = processHandle;
+                processHandle = null; // Background task now owns disposal of handle.
+
+                _ = Task.Run(async () =>
                 {
-                    var timeoutMs = options.CleanupTimeoutMs > 0 ? options.CleanupTimeoutMs : 15000;
-                    await WaitUntilConsumedThenDeleteAsync(linkageXmlPath, processHandle, timeoutMs, cancellationToken)
-                        .ConfigureAwait(false);
-                }
+                    try
+                    {
+                        await WaitUntilConsumedThenClearAsync(linkageXmlPath, handle, timeoutMs, minDelayMs, clearContent, cts.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // A newer launch cancelled this cleanup before taking over linkage.xml.
+                    }
+                    finally
+                    {
+                        handle?.Dispose();
+                    }
+                });
             }
-            finally
+            else
             {
                 processHandle?.Dispose();
             }
@@ -316,14 +355,22 @@ namespace Vatech.EzDent.Sdk.Services
             };
         }
 
-        private async Task WaitUntilConsumedThenDeleteAsync(
+        private async Task WaitUntilConsumedThenClearAsync(
             string linkageXmlPath,
             IProcessHandle? processHandle,
             int timeoutMs,
+            int minDelayMs,
+            string clearContent,
             CancellationToken cancellationToken)
         {
             var elapsed = 0;
             const int pollMs = 100;
+
+            if (minDelayMs > 0)
+            {
+                await Task.Delay(minDelayMs, cancellationToken).ConfigureAwait(false);
+                elapsed += minDelayMs;
+            }
 
             while (elapsed < timeoutMs)
             {
@@ -334,10 +381,9 @@ namespace Vatech.EzDent.Sdk.Services
                     return;
                 }
 
-                if (processHandle != null && processHandle.HasExited)
+                if (processHandle == null || processHandle.HasExited)
                 {
-                    TryDeleteFile(linkageXmlPath);
-                    return;
+                    break;
                 }
 
                 var step = Math.Min(pollMs, timeoutMs - elapsed);
@@ -345,7 +391,21 @@ namespace Vatech.EzDent.Sdk.Services
                 elapsed += step;
             }
 
-            TryDeleteFile(linkageXmlPath);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Synchronize file clearing with OpenPatientAsync so a concurrent launch cannot be overwritten.
+            await InProcessLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    TryClearFile(linkageXmlPath, clearContent);
+                }
+            }
+            finally
+            {
+                InProcessLock.Release();
+            }
         }
 
         private void RecordOpenedPatient(EzDentPatient patient)
@@ -390,13 +450,13 @@ namespace Vatech.EzDent.Sdk.Services
             }
         }
 
-        private static bool TryDeleteFile(string path)
+        private static bool TryClearFile(string path, string? emptyContent = null)
         {
             try
             {
                 if (File.Exists(path))
                 {
-                    File.Delete(path);
+                    File.WriteAllText(path, emptyContent ?? string.Empty);
                     return true;
                 }
             }

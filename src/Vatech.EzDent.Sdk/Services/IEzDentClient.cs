@@ -43,9 +43,15 @@ namespace Vatech.EzDent.Sdk.Services
         EzDentInstallation DiscoverInstallation(string? customBinOrRootDirectory = null);
 
         /// <summary>
-        /// Grants <c>Users</c> Modify permission on the EzDent-i <c>Bin</c> folder once (requires Administrator)
-        /// so subsequent <see cref="OpenPatientAsync"/> calls succeed without any UAC prompt.
+        /// Creates <c>linkage.xml</c> (if needed) and grants <c>Users</c> Read/Write permission on that single file
+        /// (requires Administrator once) so subsequent <see cref="OpenPatientAsync"/> calls succeed without any UAC prompt.
         /// </summary>
+        GrantBinFolderAccessResult GrantLinkageFileAccess(string? customBinOrRootDirectory = null);
+
+        /// <summary>
+        /// Obsolete alias for <see cref="GrantLinkageFileAccess"/>.
+        /// </summary>
+        [Obsolete("Use GrantLinkageFileAccess() instead.")]
         GrantBinFolderAccessResult GrantBinFolderAccess(string? customBinOrRootDirectory = null);
 
         /// <summary>
@@ -54,8 +60,8 @@ namespace Vatech.EzDent.Sdk.Services
         string BuildLinkageXml(EzDentPatient patient, EzDentLaunchOptions? options = null);
 
         /// <summary>
-        /// Serializes concurrent launches, writes <c>linkage.xml</c> into the EzDent-i <c>Bin</c> folder,
-        /// launches the appropriate loader, and cleans up <c>linkage.xml</c> once consumed.
+        /// Serializes concurrent launches, writes <c>linkage.xml</c>, launches the appropriate loader,
+        /// returns immediately, and schedules background PHI cleanup once consumed.
         /// </summary>
         Task<EzDentLaunchResult> OpenPatientAsync(
             EzDentPatient patient,
@@ -63,8 +69,15 @@ namespace Vatech.EzDent.Sdk.Services
             CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Removes <c>linkage.xml</c> from the EzDent-i <c>Bin</c> folder if present.
+        /// Empties <c>linkage.xml</c> in the EzDent-i <c>Bin</c> folder (overwriting rather than deleting,
+        /// so standard users without <c>Delete</c> permission can clear PHI safely).
         /// </summary>
+        bool ClearLinkageXml(string? customBinOrRootDirectory = null, string? emptyContent = null);
+
+        /// <summary>
+        /// Obsolete alias for <see cref="ClearLinkageXml"/>.
+        /// </summary>
+        [Obsolete("Use ClearLinkageXml() instead.")]
         bool DeleteLinkageXml(string? customBinOrRootDirectory = null);
 
         /// <summary>

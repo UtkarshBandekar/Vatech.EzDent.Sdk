@@ -35,7 +35,7 @@ namespace Vatech.EzDent.Sdk.Models
 
         /// <summary>
         /// Requests Windows UAC elevation (<c>Verb = "runas"</c>) when starting the loader process.
-        /// Prefer running <c>GrantBinFolderAccess()</c> once as Administrator instead so daily launches need no prompt.
+        /// Prefer running <c>GrantLinkageFileAccess()</c> once as Administrator instead so daily launches need no prompt.
         /// </summary>
         public bool RunAsAdministrator { get; set; }
 
@@ -45,17 +45,29 @@ namespace Vatech.EzDent.Sdk.Models
         public string? AdditionalArguments { get; set; }
 
         /// <summary>
-        /// When <c>true</c>, waits until the loader finishes reading <c>linkage.xml</c> (loader exit or file removal,
-        /// bounded by <see cref="CleanupTimeoutMs"/>) and deletes <c>linkage.xml</c> so patient PHI is not left on disk.
+        /// When <c>true</c>, clears <c>linkage.xml</c> in the background once the loader exits (after at least
+        /// <see cref="CleanupMinimumDelayMs"/>) or <see cref="CleanupTimeoutMs"/> elapses, without blocking <c>OpenPatientAsync</c>.
         /// Defaults to <c>true</c>.
         /// </summary>
         public bool CleanupLinkageXmlAfterLaunch { get; set; } = true;
 
         /// <summary>
-        /// Maximum time in milliseconds to wait for the loader process to exit or consume <c>linkage.xml</c>
-        /// before deleting the file. Defaults to 15000 ms.
+        /// Minimum time in milliseconds to keep <c>linkage.xml</c> on disk after launch before clearing it,
+        /// even if the loader executable exits immediately. Defaults to 3000 ms.
+        /// </summary>
+        public int CleanupMinimumDelayMs { get; set; } = 3000;
+
+        /// <summary>
+        /// Maximum time in milliseconds to wait for the loader process to exit before clearing <c>linkage.xml</c>.
+        /// Defaults to 15000 ms.
         /// </summary>
         public int CleanupTimeoutMs { get; set; } = 15000;
+
+        /// <summary>
+        /// Content written to <c>linkage.xml</c> when clearing PHI (defaults to empty string; set to
+        /// <c>&lt;LinkageParameter/&gt;</c> if a specific EzDent-i build complains on a zero-byte file).
+        /// </summary>
+        public string CleanupEmptyContent { get; set; } = string.Empty;
 
         /// <summary>
         /// Maximum time in milliseconds to wait for another concurrent launch to finish before failing with

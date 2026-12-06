@@ -8,11 +8,16 @@ Open-source (MIT) C# .NET SDK and optional Local Bridge for integrating **Vatech
 
 ## Tested With & Verification Status
 
-| Component / Environment | Status | Notes |
+| Check / Environment | Status | Notes |
 | --- | --- | --- |
 | .NET SDK `10.0.404` & `11.0.100` (`netstandard2.0`, `net48`, `net8.0`, `net10.0`) | **Verified (CI & Local Build)** | Builds with 0 warnings; all unit tests pass using mocked Registry/Process/DICOM fixtures |
-| `linkage.xml` schema (`<LinkageParameter><Patient ...>`) | **Schema Reference / Pending Clinic Run** | Golden fixture at `tests/Vatech.EzDent.Sdk.Tests/TestData/linkage.golden.xml`; run `tools/Verify-EzDentClinic.ps1` on `HARSHALI-PC` to confirm on EzDent-i `3.1.5.1` |
-| EzDent-i for India `3.1.5.1` (`HARSHALI-PC`, Windows 11 Pro) | **Pending On-Device Clinic Test** | Paths & registry layout modeled directly from `HARSHALI-PC` inspection; verify Marathi/Devanagari encoding, `D'Souza` apostrophe, unknown `ChartNumber` creation, and already-open switching via `tools/Verify-EzDentClinic.ps1` |
+| **Test 1:** `linkage.xml` schema (`dd/MM/yyyy`, `Male`/`Female`, `ChartNumber`) | **Pending Clinic Run (`HARSHALI-PC`)** | Run `tools/Verify-EzDentClinic.ps1` on EzDent-i `3.1.5.1`; schema fixture at `tests/Vatech.EzDent.Sdk.Tests/TestData/linkage.golden.xml` |
+| **Test 2:** Marathi Devanagari + apostrophe (`आरव` `D'Souza`, UTF-8) | **Pending Clinic Run (`HARSHALI-PC`)** | Verify whether EzDent-i `3.1.5.1` displays UTF-8 cleanly or requires `XmlEncodingName` override |
+| **Test 3:** Already-open EzDent-i switch to another patient | **Pending Clinic Run (`HARSHALI-PC`)** | Confirm `VTE2Loader32.exe` switches active patient chart while EzDent-i is already running |
+| **Test 4:** Existing `ChartNumber` with differing name | **Pending Clinic Run (`HARSHALI-PC`)** | Document whether EzDent-i keeps existing name, updates it, or prompts |
+| **Test 5:** Cold-start clean-up timing (empty `linkage.xml` after 3 s) | **Pending Clinic Run (`HARSHALI-PC`)** | Verify `CleanupMinimumDelayMs = 3000` is enough for cold startup; plus desktop shortcut check on empty file (`""` vs `<LinkageParameter/>`) |
+| **Test 6:** Does EzDent-i alter or delete `linkage.xml`? | **Pending Clinic Run (`HARSHALI-PC`)** | Verify file-level ACL (`Read \| Write`, no `Delete`) stays intact after launch |
+| **Test 7:** Exported `.dcm` `PatientID` `(0010,0020)` match | **Pending Clinic Run (`HARSHALI-PC`)** | Verify exported `.dcm` in `C:\xray` or `Cache\Images` carries `ChartNumber` |
 
 ---
 
@@ -21,13 +26,13 @@ Open-source (MIT) C# .NET SDK and optional Local Bridge for integrating **Vatech
 1. **`DiscoverInstallation()`** (`EzDentInstallationLocator`):
    - Reads both 32-bit and 64-bit Windows Registry views (`HKLM\SOFTWARE\Ewoosoft\E2`, `HKLM\SOFTWARE\Ewoosoft\Common\FM`, `HKCU\Software\Ewoosoft\E2_Export`).
    - Supports regional folders including `EzDent-i for India` and `EzDent-i`, plus forward-slash export paths like `C:/xray`.
-2. **`GrantBinFolderAccess()` + `--grant-access`**:
-   - One-time elevated step that grants `BUILTIN\Users` `Modify` permission on the `Bin` folder only.
-   - Daily front-desk `OpenPatientAsync()` calls run as a normal standard user with **zero UAC prompts**.
+2. **`GrantLinkageFileAccess()` + `--grant-access`**:
+   - One-time elevated step that creates `linkage.xml` (if missing) and grants `BUILTIN\Users` `Read | Write` (no `Delete`) on **`linkage.xml` only** — keeping the `Bin` folder itself protected so users cannot add or delete files next to EzDent-i's executables.
+   - Daily front-desk `OpenPatientAsync()` calls overwrite `linkage.xml` as a normal standard user with **zero UAC prompts**.
 3. **`OpenPatientAsync()`** (`EzDentClient`):
-   - Serializes concurrent launches with an in-process `SemaphoreSlim` and named Windows `Mutex` so rapid clicks never overwrite each other's `linkage.xml`.
-   - Returns typed `EzDentLaunchErrorCode` values (`ValidationFailed`, `EzDentNotInstalled`, `NoWriteAccess`, `LoaderStartFailed`, `Timeout`, `Cancelled`).
-   - Waits until the loader process exits or deletes `linkage.xml` (bounded by `CleanupTimeoutMs`) before cleaning up `linkage.xml`.
+   - Serializes concurrent launches with an in-process `SemaphoreSlim` and named Windows `Mutex` (`Local\Vatech.EzDent.Sdk.LinkageLock`).
+   - Returns immediately after starting the loader with typed `EzDentLaunchErrorCode` values (`ValidationFailed`, `EzDentNotInstalled`, `NoWriteAccess`, `LoaderStartFailed`, `Timeout`, `Cancelled`).
+   - Clears `linkage.xml` in the background (emptying it instead of deleting it) after `CleanupMinimumDelayMs` (default 3000 ms) once the loader exits or `CleanupTimeoutMs` elapses — and cancels any pending cleanup automatically if a newer launch starts.
 4. **`EzDentExportWatcher` + `EzDentExportMatcher`**:
    - Waits for newly exported files (e.g., `C:\xray\IS*.png`) to stop changing size and unlock exclusively before raising `ImageExported`.
    - Suppresses duplicate imports in memory and optionally persists handled paths (`ProcessedRegistryFilePath`) or moves handled files (`ArchiveSubfolderName`).
@@ -35,7 +40,8 @@ Open-source (MIT) C# .NET SDK and optional Local Bridge for integrating **Vatech
      1. Direct DICOM `(0010,0020)` `PatientID` (`High`)
      2. Companion `<stem>.dcm` in `Cache\Images` or `Common\FM\FMData\Files` (`High`)
      3. Known chart numbers in filename/folder (`Medium`)
-     4. Most recently opened patient(s) via `OpenPatientAsync` within a configurable window (`Medium` / `Low`, returning `CandidateChartNumbers` when ambiguous)
+     4. Most recently opened patient(s) via `OpenPatientAsync` within a configurable window (`Medium` / `Low`, returning `CandidateChartNumbers` when ambiguous).
+        > **Note:** "Recently opened" matches only know about patients opened through the SDK since the application started, so staff must always confirm `Medium`/`Low` fallback matches before filing.
 
 ---
 
@@ -45,7 +51,7 @@ Open-source (MIT) C# .NET SDK and optional Local Bridge for integrating **Vatech
 
 ```csharp
 var client = new EzDentClient();
-var acl = client.GrantBinFolderAccess();
+var acl = client.GrantLinkageFileAccess();
 if (!acl.Success)
 {
     MessageBox.Show(acl.Message);
@@ -82,7 +88,7 @@ if (!result.Success)
     switch (result.ErrorCode)
     {
         case EzDentLaunchErrorCode.NoWriteAccess:
-            // Prompt user once to grant Bin folder write access
+            // Prompt user once to run GrantLinkageFileAccess() as Administrator
             break;
         case EzDentLaunchErrorCode.EzDentNotInstalled:
             // Show EzDent-i not found message
@@ -108,8 +114,7 @@ using var watcher = new EzDentExportWatcher(new EzDentExportWatcherOptions
 
 watcher.ImageExported += (sender, e) =>
 {
-    // e.PatientMatch.Confidence == High / Medium / Low / None
-    // e.PatientMatch.ChartNumber -> matched patient chart number
+    // High confidence -> auto-file; Medium/Low/None -> ask staff to confirm patient.
 };
 watcher.Start();
 ```
@@ -127,16 +132,6 @@ For browser-based PMS frontends, `Vatech.EzDent.LocalBridge` binds strictly to `
 - **Chrome Private Network Access (PNA):** Emits `Access-Control-Allow-Private-Network: true` on `OPTIONS` preflight requests only for origins listed in `Bridge:AllowedOrigins`.
 - **Safe `vatech-ezdent://` handling:** Validates every field, rejects control characters/unknown parameters, and requires explicit user confirmation before launching.
 - **PHI-free logging & startup:** Logs never include patient names or demographics. Use `--install-startup` on the published `.exe` (never `dotnet run`) to launch at Windows sign-in.
-
----
-
-## Clinic PC Verification Checklist (`HARSHALI-PC`)
-
-Run [Verify-EzDentClinic.ps1](tools/Verify-EzDentClinic.ps1) on the clinic laptop with EzDent-i `3.1.5.1` installed to verify and record:
-1. Element names, `dd/MM/yyyy` date format, `Male`/`Female`, and `ChartNumber` matching.
-2. Marathi/Hindi Devanagari characters and apostrophes (`D'Souza`) rendering without garbling.
-3. Unknown `ChartNumber` creation vs existing `ChartNumber` with a differing name.
-4. Second launch behavior when EzDent-i is already open.
 
 ---
 
